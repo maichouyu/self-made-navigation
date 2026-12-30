@@ -1,14 +1,13 @@
 'use strict';
 
-// 每次更新 index.html 或樣式時，請遞增版本號以清掉舊快取
-const CACHE_NAME = 'nav-v4-0-pwa-v1';
+// 每次更新 index.html、manifest.json 或圖示時，請遞增版本號以清掉舊快取
+const CACHE_NAME = 'nav-v4-0-pwa-v2';
 
 const APP_PAGE_FILES = ['./', './index.html', './manifest.json'];
 const ICON_FILES = [
-  './icon-192.png',
-  './icon-512.png',
-  './icon-512-maskable.png',
-  './apple-touch-icon.png'
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './icons/icon-512-maskable.png'
 ];
 const LEAFLET_ASSETS = [
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
@@ -23,7 +22,7 @@ const LEAFLET_URL_SET = new Set(LEAFLET_ASSETS);
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      // 核心頁面優先快取；圖示與外部 CDN 改用 allSettled，避免缺檔導致整份 SW 安裝失敗
+      // 核心頁面優先快取；圖示與外部 CDN 改用 allSettled，避免單檔失敗導致整份 SW 無法安裝
       await cache.addAll(APP_PAGE_FILES);
       await Promise.allSettled(
         ICON_FILES.map((url) => cache.add(url))
@@ -68,7 +67,9 @@ self.addEventListener('fetch', (event) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
             const cacheKey = req.mode === 'navigate' ? scopeUrl('./index.html') : req;
-            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+            caches.open(CACHE_NAME)
+              .then((cache) => cache.put(cacheKey, copy))
+              .catch(() => {});
           }
           return resp;
         })
@@ -92,7 +93,9 @@ self.addEventListener('fetch', (event) => {
         return fetch(req).then((resp) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            caches.open(CACHE_NAME)
+              .then((cache) => cache.put(req, copy))
+              .catch(() => {});
           }
           return resp;
         });
