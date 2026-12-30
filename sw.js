@@ -1,155 +1,105 @@
-/* sw.js — 自製導航 v3.10.4 PWA */
 'use strict';
 
-const VERSION = 'nav-v3.10.4';
-const SHELL_CACHE = `${VERSION}-shell`;
-const TILE_CACHE = `${VERSION}-tiles`;
-const MAX_TILE_ENTRIES = 600;
+// 每次更新 index.html 或樣式時，請遞增版本號以清掉舊快取
+const CACHE_NAME = 'nav-v4-0-pwa-v1';
 
-const SHELL_ASSETS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
+const APP_PAGE_FILES = ['./', './index.html', './manifest.json'];
+const ICON_FILES = [
+  './icon-192.png',
+  './icon-512.png',
+  './icon-512-maskable.png',
+  './apple-touch-icon.png'
+];
+const LEAFLET_ASSETS = [
   'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
-  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
+  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
 ];
 
-// 這些主機的請求一律走網路，不快取（即時資料）
-const NETWORK_ONLY_HOSTS = [
-  'navigation.leochang101817.workers.dev',
-  'router.project-osrm.org',
-  'graphhopper.com',
-  'api.leochangrainapi.com',
-  'weatherapp.leochang101817.workers.dev',
-];
-
-function isTileRequest(url) {
-  return /(^|\.)tile\.openstreetmap\.org$/.test(url.hostname);
-}
-
-function isNetworkOnly(url) {
-  return NETWORK_ONLY_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h));
-}
+const scopeUrl = (p) => new URL(p, self.registration.scope).href;
+const PAGE_URL_SET = new Set(APP_PAGE_FILES.map(scopeUrl));
+const ICON_URL_SET = new Set(ICON_FILES.map(scopeUrl));
+const LEAFLET_URL_SET = new Set(LEAFLET_ASSETS);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    (async () => {
-      const cache = await caches.open(SHELL_CACHE);
-      // 逐項快取：單一 CDN 失敗不會拖垮整個 shell
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // 核心頁面優先快取；圖示與外部 CDN 改用 allSettled，避免缺檔導致整份 SW 安裝失敗
+      await cache.addAll(APP_PAGE_FILES);
       await Promise.allSettled(
-        SHELL_ASSETS.map(u =>
-          cache.add(new Request(u, { cache: 'reload' }))
-            .catch(err => console.warn('[SW] precache failed:', u, err && err.message))
-        )
+        ICON_FILES.map((url) => cache.add(url))
       );
-      await self.skipWaiting();
-    })()
+      await Promise.allSettled(
+        LEAFLET_ASSETS.map(async (url) => {
+          const resp = await fetch(new Request(url, { mode: 'cors' }));
+          if (resp.ok) await cache.put(url, resp);
+        })
+      );
+    }).then(() => self.skipWaiting())
   );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    (async () => {
-      const keys = await caches.keys();
-      await Promise.all(
+    caches.keys()
+      .then((keys) => Promise.all(
         keys
-          .filter(k => k !== SHELL_CACHE && k !== TILE_CACHE)
-          .map(k => caches.delete(k))
-      );
-      await self.clients.claim();
-    })()
+          .filter((k) => k.startsWith('nav-v4-') && k !== CACHE_NAME)
+          .map((k) => caches.delete(k))
+      ))
+      .then(() => self.clients.claim())
   );
-});
-
-self.addEventListener('message', (event) => {
-  if (event.data === 'SKIP_WAITING') self.skipWaiting();
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  // POST（算路、路況匹配、登入同步等）與非 GET 請求一律交給網路
   if (req.method !== 'GET') return;
 
-  let url;
-  try { url = new URL(req.url); } catch (e) { return; }
+  const url = new URL(req.url);
 
-  // 1) 即時資料：永不快取
-  if (isNetworkOnly(url)) {
-    event.respondWith(fetch(req).catch(() => new Response(
-      JSON.stringify({ ok: false, error: 'OFFLINE' }),
-      { status: 503, headers: { 'Content-Type': 'application/json' } }
-    )));
-    return;
-  }
-
-  // 2) 圖磚：cache-first，限制數量
-  if (isTileRequest(url)) {
+  // 1) 同源 HTML 頁面／導航與 manifest.json：Network-First
+  if (
+    url.origin === self.location.origin &&
+    (req.mode === 'navigate' || PAGE_URL_SET.has(url.href))
+  ) {
     event.respondWith(
-      (async () => {
-        const cache = await caches.open(TILE_CACHE);
-        const hit = await cache.match(req);
-        if (hit) return hit;
-        try {
-          const res = await fetch(req);
-          if (res && (res.ok || res.type === 'opaque')) {
-            cache.put(req, res.clone()).then(() => trimCache(cache, MAX_TILE_ENTRIES)).catch(() => {});
+      fetch(req)
+        .then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            const cacheKey = req.mode === 'navigate' ? scopeUrl('./index.html') : req;
+            caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
           }
-          return res;
-        } catch (e) {
-          return new Response('', { status: 504, statusText: 'Tile offline' });
-        }
-      })()
-    );
-    return;
-  }
-
-  // 3) 導覽請求：network-first，離線回 index.html
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      (async () => {
-        try {
-          const res = await fetch(req, { cache: 'no-cache' });
-          if (res && res.ok) {
-            const cache = await caches.open(SHELL_CACHE);
-            // 同時寫入實際 URL 與 index.html，避免路徑變體拿到舊檔
-            cache.put(req, res.clone()).catch(() => {});
-            cache.put('./index.html', res.clone()).catch(() => {});
-          }
-          return res;
-        } catch (e) {
-          const cache = await caches.open(SHELL_CACHE);
-          return (await cache.match(req)) ||
-                 (await cache.match('./index.html')) ||
-                 new Response('離線中，且尚未快取導航頁面', {
-                   status: 503,
-                   headers: { 'Content-Type': 'text/plain; charset=utf-8' }
-                 });
-        }
-      })()
-    );
-    return;
-  }
-
-  // 4) 其他靜態資源（CDN 的 Leaflet 等）：stale-while-revalidate
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(SHELL_CACHE);
-      const hit = await cache.match(req);
-      const network = fetch(req)
-        .then((res) => {
-          if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
-          return res;
+          return resp;
         })
-        .catch(() => null);
-      return hit || (await network) || new Response('', { status: 504 });
-    })()
-  );
-});
-
-async function trimCache(cache, maxEntries) {
-  const keys = await cache.keys();
-  if (keys.length <= maxEntries) return;
-  const remove = keys.length - maxEntries;
-  for (let i = 0; i < remove; i++) {
-    await cache.delete(keys[i]);
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return (
+            (await cache.match(req)) ||
+            (await cache.match(scopeUrl('./index.html'))) ||
+            (await cache.match(scopeUrl('./')))
+          );
+        })
+    );
+    return;
   }
-}
+
+  // 2) 圖示與固定版本 Leaflet 1.9.4：Cache-First
+  if (ICON_URL_SET.has(url.href) || LEAFLET_URL_SET.has(url.href)) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return resp;
+        });
+      })
+    );
+    return;
+  }
+
+  // 3) 其餘請求（OSM 圖磚、TDX/HERE/1968、OSRM、GraphHopper、天氣、帳號 API）一律直接走網路
+});
